@@ -60,83 +60,96 @@ public class FlutterSecureStorage {
     }
 
     boolean containsKey(String key) {
-        ensureInitialized();
-        return preferences.contains(key);
+        synchronized (LOCK) {
+            ensureInitialized(false);
+            return preferences.contains(key);
+        }
     }
 
     String read(String key) throws Exception {
-        ensureInitialized();
+        synchronized (LOCK) {
+            ensureInitialized(false);
 
-        String rawValue = preferences.getString(key, null);
-        if (getUseEncryptedSharedPreferences()) {
-            return rawValue;
+            String rawValue = preferences.getString(key, null);
+            if (getUseEncryptedSharedPreferences()) {
+                return rawValue;
+            }
+            return decodeRawValue(rawValue);
         }
-        return decodeRawValue(rawValue);
     }
 
     @SuppressWarnings("unchecked")
     public Map<String, String> readAll() throws Exception {
-        ensureInitialized();
+        synchronized (LOCK) {
+            ensureInitialized(false);
 
-        Map<String, String> raw = (Map<String, String>) preferences.getAll();
+            Map<String, String> raw = (Map<String, String>) preferences.getAll();
 
-        Map<String, String> all = new HashMap<>();
-        for (Map.Entry<String, String> entry : raw.entrySet()) {
-            String keyWithPrefix = entry.getKey();
-            if (keyWithPrefix.contains(ELEMENT_PREFERENCES_KEY_PREFIX)) {
-                String key = entry.getKey().replaceFirst(ELEMENT_PREFERENCES_KEY_PREFIX + '_', "");
-                if (getUseEncryptedSharedPreferences()) {
-                    all.put(key, entry.getValue());
-                } else {
-                    String rawValue = entry.getValue();
-                    String value = decodeRawValue(rawValue);
+            Map<String, String> all = new HashMap<>();
+            for (Map.Entry<String, String> entry : raw.entrySet()) {
+                String keyWithPrefix = entry.getKey();
+                if (keyWithPrefix.contains(ELEMENT_PREFERENCES_KEY_PREFIX)) {
+                    String key = entry.getKey().replaceFirst(ELEMENT_PREFERENCES_KEY_PREFIX + '_', "");
+                    if (getUseEncryptedSharedPreferences()) {
+                        all.put(key, entry.getValue());
+                    } else {
+                        String rawValue = entry.getValue();
+                        String value = decodeRawValue(rawValue);
 
-                    all.put(key, value);
+                        all.put(key, value);
+                    }
                 }
             }
+            return all;
         }
-        return all;
     }
 
     void write(String key, String value) throws Exception {
-        ensureInitialized();
+        synchronized (LOCK) {
+            ensureInitialized(true);
 
-        SharedPreferences.Editor editor = preferences.edit();
+            SharedPreferences.Editor editor = preferences.edit();
 
-        if (getUseEncryptedSharedPreferences()) {
-            editor.putString(key, value);
-        } else {
-            byte[] result = storageCipher.encrypt(value.getBytes(charset));
-            editor.putString(key, Base64.encodeToString(result, 0));
+            if (getUseEncryptedSharedPreferences()) {
+                editor.putString(key, value);
+            } else {
+                byte[] result = storageCipher.encrypt(value.getBytes(charset));
+                editor.putString(key, Base64.encodeToString(result, 0));
+                // The prepared store of the same file takes this entry over when it is prepared again.
+                prepareAnew();
+            }
+            editor.apply();
         }
-        editor.apply();
     }
 
+    /** Needs no proof of the master key: an entry that is gone from the file is gone for every key. */
     public void delete(String key) {
-        ensureInitialized();
+        synchronized (LOCK) {
+            ensureInitialized(false);
 
-        SharedPreferences.Editor editor = preferences.edit();
-        editor.remove(key);
-        editor.apply();
-    }
-
-    void deleteAll() {
-        ensureInitialized();
-
-        final SharedPreferences.Editor editor = preferences.edit();
-        editor.clear();
-        if (!getUseEncryptedSharedPreferences()) {
-            storageCipherFactory.storeCurrentAlgorithms(editor);
+            SharedPreferences.Editor editor = preferences.edit();
+            editor.remove(key);
+            editor.apply();
         }
-        editor.apply();
     }
 
-    @SuppressWarnings({"ConstantConditions"})
-    private void ensureInitialized() {
-        // Check if already initialized.
-        // TODO: Disable for now because this will break mixed usage of secureSharedPreference
-//        if (preferences != null) return;
+    /** In the older format it takes the keys of the file along, and so it does when nothing can open them any more. */
+    void deleteAll() {
+        synchronized (LOCK) {
+            ensureInitialized(true);
 
+            final SharedPreferences.Editor editor = preferences.edit();
+            editor.clear();
+            if (!getUseEncryptedSharedPreferences()) {
+                storageCipherFactory.storeCurrentAlgorithms(editor);
+            }
+            editor.apply();
+        }
+    }
+
+    /** [isForWriting]: with a store that is opened now. See PREPARED. */
+    @SuppressWarnings({"ConstantConditions"})
+    private void ensureInitialized(boolean isForWriting) {
         if (options.containsKey("sharedPreferencesName") && !((String) options.get("sharedPreferencesName")).isEmpty()) {
             SHARED_PREFERENCES_NAME = (String) options.get("sharedPreferencesName");
         }
@@ -159,8 +172,7 @@ public class FlutterSecureStorage {
         }
         if (getUseEncryptedSharedPreferences() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
-                preferences = initializeEncryptedSharedPreferencesManager(applicationContext);
-                checkAndMigrateToEncrypted(nonEncryptedPreferences, preferences);
+                preferences = encryptedPreferences(nonEncryptedPreferences, isForWriting);
             } catch (Exception e) {
                 Log.e(TAG, "EncryptedSharedPreferences initialization failed", e);
                 preferences = nonEncryptedPreferences;
@@ -202,13 +214,16 @@ public class FlutterSecureStorage {
             }
             storageCipherFactory.storeCurrentAlgorithms(editor);
             editor.apply();
+            // The prepared store of the same file cannot list these names. It takes them over when it is prepared again.
+            prepareAnew();
         } catch (Exception e) {
             Log.e(TAG, "re-encryption failed", e);
             storageCipher = storageCipherFactory.getSavedStorageCipher(applicationContext);
         }
     }
 
-    private void checkAndMigrateToEncrypted(SharedPreferences source, SharedPreferences target) {
+    /** Whether every entry was taken over. */
+    private boolean checkAndMigrateToEncrypted(SharedPreferences source, SharedPreferences target) {
         try {
             for (Map.Entry<String, ?> entry : source.getAll().entrySet()) {
                 Object v = entry.getValue();
@@ -222,25 +237,92 @@ public class FlutterSecureStorage {
             final SharedPreferences.Editor sourceEditor = source.edit();
             storageCipherFactory.removeCurrentAlgorithms(sourceEditor);
             sourceEditor.apply();
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "Data migration failed", e);
+            return false;
+        }
+    }
+
+    /**
+     * The engines of a process share the files and the keys, so a call is one step for all of them: from preparing the store to its last
+     * change of the file. Whoever calls something private here holds this.
+     */
+    static final Object LOCK = new Object();
+
+    /**
+     * The prepared store of each file, for every engine of this process, because preparing one asks the Android key store, which takes long.
+     *
+     * Only for reading and deleting. A kept store does not notice that its master key is gone or replaced, and what it wrote then nobody
+     * could read after a restart. So writing prepares the store each time: that opens the keys of the file with the master key.
+     */
+    static final Map<String, Prepared> PREPARED = new HashMap<>();
+
+    static final class Prepared {
+        final SharedPreferences store;
+        final String keys;
+        final String prefix;
+
+        Prepared(SharedPreferences store, String keys, String prefix) {
+            this.store = store;
+            this.keys = keys;
+            this.prefix = prefix;
+        }
+    }
+
+    /**
+     * A prepared store holds the keys that its [file] had then. The file holds them as well, and it decides: when they are not the same any
+     * more, what the old store writes could not be read after a restart. Entries in the older format are taken over by their prefix, so
+     * another prefix prepares it again.
+     */
+    @RequiresApi(api = Build.VERSION_CODES.M)
+    private SharedPreferences encryptedPreferences(SharedPreferences file, boolean isForWriting) throws GeneralSecurityException, IOException {
+        final String keys = keysOf(file);
+        final Prepared known = PREPARED.get(SHARED_PREFERENCES_NAME);
+        if (known != null && !isForWriting && known.keys.equals(keys) && known.prefix.equals(ELEMENT_PREFERENCES_KEY_PREFIX)) return known.store;
+
+        PREPARED.remove(SHARED_PREFERENCES_NAME);
+        final SharedPreferences store = initializeEncryptedSharedPreferencesManager(applicationContext, file);
+        final boolean complete = checkAndMigrateToEncrypted(file, store);
+        // Kept only when it surely holds the keys of the file: those that were there before and still are.
+        if (complete && keys != null && keys.equals(keysOf(file))) {
+            PREPARED.put(SHARED_PREFERENCES_NAME, new Prepared(store, keys, ELEMENT_PREFERENCES_KEY_PREFIX));
+        }
+        return store;
+    }
+
+    /** Null when the file does not hold both. */
+    private static String keysOf(SharedPreferences file) {
+        final String names = file.getString("__androidx_security_crypto_encrypted_prefs_key_keyset__", null);
+        final String values = file.getString("__androidx_security_crypto_encrypted_prefs_value_keyset__", null);
+        return names == null || values == null ? null : names + '/' + values;
+    }
+
+    /** The next call prepares the store of this file again. */
+    void prepareAnew() {
+        synchronized (LOCK) {
+            PREPARED.remove(SHARED_PREFERENCES_NAME);
         }
     }
 
     @RequiresApi(api = Build.VERSION_CODES.M)
-    private SharedPreferences initializeEncryptedSharedPreferencesManager(Context context) throws GeneralSecurityException, IOException {
-        MasterKey key = new MasterKey.Builder(context)
-                .setKeyGenParameterSpec(
-                        new KeyGenParameterSpec
-                                .Builder(MasterKey.DEFAULT_MASTER_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                                .setKeySize(256).build())
-                .build();
+    private SharedPreferences initializeEncryptedSharedPreferencesManager(Context context, SharedPreferences file) throws GeneralSecurityException, IOException {
+        // A file with keys never reaches the code that makes a master key: a new one could not open it. The builder makes one whenever the
+        // key store says that there is none, and a key store that fails for a moment says so too.
+        if (keysOf(file) == null) {
+            new MasterKey.Builder(context)
+                    .setKeyGenParameterSpec(
+                            new KeyGenParameterSpec
+                                    .Builder(MasterKey.DEFAULT_MASTER_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                                    .setKeySize(256).build())
+                    .build();
+        }
         return EncryptedSharedPreferences.create(
-                context,
                 SHARED_PREFERENCES_NAME,
-                key,
+                MasterKey.DEFAULT_MASTER_KEY_ALIAS,
+                context,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         );

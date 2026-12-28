@@ -68,19 +68,9 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
     }
 
     @SuppressWarnings("unchecked")
-    private String getKeyFromCall(MethodCall call) {
-        Map<String, Object> arguments = (Map<String, Object>) call.arguments;
-        return addPrefixToKey((String) arguments.get("key"));
-    }
-
-    @SuppressWarnings("unchecked")
     private String getValueFromCall(MethodCall call) {
         Map<String, Object> arguments = (Map<String, Object>) call.arguments;
         return (String) arguments.get("value");
-    }
-
-    private String addPrefixToKey(String key) {
-        return secureStorage.ELEMENT_PREFERENCES_KEY_PREFIX + "_" + key;
     }
 
     /**
@@ -117,15 +107,24 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
     class MethodRunner implements Runnable {
         private final MethodCall call;
         private final Result result;
+        // The engine can go while this waits.
+        private final FlutterSecureStorage secureStorage = FlutterSecureStoragePlugin.this.secureStorage;
 
         MethodRunner(MethodCall call, Result result) {
             this.call = call;
             this.result = result;
         }
 
-        @SuppressWarnings("unchecked")
         @Override
         public void run() {
+            // The reset after an error belongs to the call: another engine could have written in between.
+            synchronized (FlutterSecureStorage.LOCK) {
+                answer();
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private void answer() {
             boolean resetOnError = false;
             try {
                 secureStorage.options = (Map<String, Object>) ((Map<String, Object>) call.arguments).get("options");
@@ -184,6 +183,7 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
             } catch (FileNotFoundException e) {
                 Log.i("Creating sharedPrefs", e.getLocalizedMessage());
             } catch (Exception e) {
+                secureStorage.prepareAnew();
                 if (resetOnError) {
                     try {
                         secureStorage.deleteAll();
@@ -195,6 +195,13 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
                     handleException(e);
                 }
             }
+        }
+
+        // Of the storage above: the plugin has none any more when its engine is gone.
+        @SuppressWarnings("unchecked")
+        private String getKeyFromCall(MethodCall call) {
+            Map<String, Object> arguments = (Map<String, Object>) call.arguments;
+            return secureStorage.ELEMENT_PREFERENCES_KEY_PREFIX + "_" + arguments.get("key");
         }
 
         private void handleException(Exception e) {
