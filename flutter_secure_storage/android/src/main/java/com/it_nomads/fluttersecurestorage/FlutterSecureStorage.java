@@ -3,6 +3,7 @@ package com.it_nomads.fluttersecurestorage;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.os.SystemClock;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -15,12 +16,21 @@ import androidx.security.crypto.MasterKey;
 import com.it_nomads.fluttersecurestorage.ciphers.StorageCipher;
 import com.it_nomads.fluttersecurestorage.ciphers.StorageCipherFactory;
 
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+
+import javax.crypto.AEADBadTagException;
 
 public class FlutterSecureStorage {
 
@@ -33,7 +43,10 @@ public class FlutterSecureStorage {
     private SharedPreferences preferences;
     private StorageCipher storageCipher;
     private StorageCipherFactory storageCipherFactory;
-    private Boolean failedToUseEncryptedSharedPreferences = false;
+    /** What this call uses: EncryptedSharedPreferences, or the older format, which is also the fallback. See staysOnFallback. */
+    private boolean usesEncryptedPreferences = false;
+    /** There are entries in the file that this call cannot open. */
+    private boolean holdsClosedEntries = false;
 
     public FlutterSecureStorage(Context context) {
         applicationContext = context.getApplicationContext();
@@ -53,15 +66,13 @@ public class FlutterSecureStorage {
 
     @SuppressWarnings({"ConstantConditions"})
     private boolean getUseEncryptedSharedPreferences() {
-        if (failedToUseEncryptedSharedPreferences) {
-            return false;
-        }
         return options.containsKey("encryptedSharedPreferences") && options.get("encryptedSharedPreferences").equals("true") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M;
     }
 
-    boolean containsKey(String key) {
+    boolean containsKey(String key) throws SecureStoreUnavailableException {
         synchronized (LOCK) {
             ensureInitialized(false);
+            requireAnswer(key);
             return preferences.contains(key);
         }
     }
@@ -69,12 +80,18 @@ public class FlutterSecureStorage {
     String read(String key) throws Exception {
         synchronized (LOCK) {
             ensureInitialized(false);
+            requireAnswer(key);
 
             String rawValue = preferences.getString(key, null);
-            if (getUseEncryptedSharedPreferences()) {
+            if (usesEncryptedPreferences) {
                 return rawValue;
             }
-            return decodeRawValue(rawValue);
+            try {
+                return decodeRawValue(rawValue);
+            } catch (Exception e) {
+                // A left-over entry that nobody can decode. That is no reason to reset the others.
+                throw holdsClosedEntries ? closedEntry() : e;
+            }
         }
     }
 
@@ -82,6 +99,7 @@ public class FlutterSecureStorage {
     public Map<String, String> readAll() throws Exception {
         synchronized (LOCK) {
             ensureInitialized(false);
+            if (holdsClosedEntries) throw closedEntry();
 
             Map<String, String> raw = (Map<String, String>) preferences.getAll();
 
@@ -90,7 +108,7 @@ public class FlutterSecureStorage {
                 String keyWithPrefix = entry.getKey();
                 if (keyWithPrefix.contains(ELEMENT_PREFERENCES_KEY_PREFIX)) {
                     String key = entry.getKey().replaceFirst(ELEMENT_PREFERENCES_KEY_PREFIX + '_', "");
-                    if (getUseEncryptedSharedPreferences()) {
+                    if (usesEncryptedPreferences) {
                         all.put(key, entry.getValue());
                     } else {
                         String rawValue = entry.getValue();
@@ -107,12 +125,14 @@ public class FlutterSecureStorage {
     void write(String key, String value) throws Exception {
         synchronized (LOCK) {
             ensureInitialized(true);
+            requireAnswer(key);
 
             SharedPreferences.Editor editor = preferences.edit();
 
-            if (getUseEncryptedSharedPreferences()) {
+            if (usesEncryptedPreferences) {
                 editor.putString(key, value);
             } else {
+                if (storageCipher == null) throw new SecureStoreUnavailableException(new GeneralSecurityException("No key for an entry in the older format"));
                 byte[] result = storageCipher.encrypt(value.getBytes(charset));
                 editor.putString(key, Base64.encodeToString(result, 0));
                 // The prepared store of the same file takes this entry over when it is prepared again.
@@ -123,24 +143,31 @@ public class FlutterSecureStorage {
     }
 
     /** Needs no proof of the master key: an entry that is gone from the file is gone for every key. */
-    public void delete(String key) {
+    public void delete(String key) throws SecureStoreUnavailableException {
         synchronized (LOCK) {
             ensureInitialized(false);
 
             SharedPreferences.Editor editor = preferences.edit();
             editor.remove(key);
             editor.apply();
+            if (holdsClosedEntries) throw closedEntry();
         }
     }
 
-    /** In the older format it takes the keys of the file along, and so it does when nothing can open them any more. */
+    /** In the older format it takes the keys of the file along, and so it does when the store cannot be opened. */
     void deleteAll() {
         synchronized (LOCK) {
-            ensureInitialized(true);
+            try {
+                ensureInitialized(true);
+            } catch (SecureStoreUnavailableException e) {
+                preferences = applicationContext.getSharedPreferences(SHARED_PREFERENCES_NAME, Context.MODE_PRIVATE);
+                usesEncryptedPreferences = false;
+                prepareAnew();
+            }
 
             final SharedPreferences.Editor editor = preferences.edit();
             editor.clear();
-            if (!getUseEncryptedSharedPreferences()) {
+            if (!usesEncryptedPreferences) {
                 storageCipherFactory.storeCurrentAlgorithms(editor);
             }
             editor.apply();
@@ -149,7 +176,7 @@ public class FlutterSecureStorage {
 
     /** [isForWriting]: with a store that is opened now. See PREPARED. */
     @SuppressWarnings({"ConstantConditions"})
-    private void ensureInitialized(boolean isForWriting) {
+    private void ensureInitialized(boolean isForWriting) throws SecureStoreUnavailableException {
         if (options.containsKey("sharedPreferencesName") && !((String) options.get("sharedPreferencesName")).isEmpty()) {
             SHARED_PREFERENCES_NAME = (String) options.get("sharedPreferencesName");
         }
@@ -170,17 +197,11 @@ public class FlutterSecureStorage {
                 Log.e(TAG, "StorageCipher initialization failed", e);
             }
         }
-        if (getUseEncryptedSharedPreferences() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                preferences = encryptedPreferences(nonEncryptedPreferences, isForWriting);
-            } catch (Exception e) {
-                Log.e(TAG, "EncryptedSharedPreferences initialization failed", e);
-                preferences = nonEncryptedPreferences;
-                failedToUseEncryptedSharedPreferences = true;
-            }
-        } else {
-            preferences = nonEncryptedPreferences;
-        }
+        holdsClosedEntries = false;
+        final SharedPreferences encrypted = getUseEncryptedSharedPreferences() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? encryptedPreferences(nonEncryptedPreferences, isForWriting) : null;
+        usesEncryptedPreferences = encrypted != null;
+        preferences = usesEncryptedPreferences ? encrypted : nonEncryptedPreferences;
     }
 
     private void initStorageCipher(SharedPreferences source) throws Exception {
@@ -276,19 +297,150 @@ public class FlutterSecureStorage {
      * another prefix prepares it again.
      */
     @RequiresApi(api = Build.VERSION_CODES.M)
-    private SharedPreferences encryptedPreferences(SharedPreferences file, boolean isForWriting) throws GeneralSecurityException, IOException {
+    private SharedPreferences encryptedPreferences(SharedPreferences file, boolean isForWriting) throws SecureStoreUnavailableException {
         final String keys = keysOf(file);
         final Prepared known = PREPARED.get(SHARED_PREFERENCES_NAME);
         if (known != null && !isForWriting && known.keys.equals(keys) && known.prefix.equals(ELEMENT_PREFERENCES_KEY_PREFIX)) return known.store;
 
-        PREPARED.remove(SHARED_PREFERENCES_NAME);
+        boolean wasLost = false;
+        for (int attempt = 0; ; attempt++) {
+            try {
+                final SharedPreferences store = prepared(file, keys);
+                CLOSED.remove(SHARED_PREFERENCES_NAME);
+                LOST.remove(SHARED_PREFERENCES_NAME);
+                forgetClosed();
+                return store;
+            } catch (Exception e) {
+                // Often it is over at once. Only the first call of many waits for that, and the first one that would take the store for lost.
+                final boolean isLost = isLost(e);
+                final boolean isNew = CLOSED.add(SHARED_PREFERENCES_NAME) || isLost && !LOST.contains(SHARED_PREFERENCES_NAME);
+                if (attempt == 0 && isNew) {
+                    wasLost = isLost;
+                    SystemClock.sleep(100);
+                    continue;
+                }
+                if (isLost && wasLost) LOST.add(SHARED_PREFERENCES_NAME);
+                Log.e(TAG, "EncryptedSharedPreferences initialization failed", e);
+                if (!staysOnFallback(file, isLost && LOST.contains(SHARED_PREFERENCES_NAME))) {
+                    // A kept store stays: it can still be read.
+                    throw new SecureStoreUnavailableException(e);
+                }
+                prepareAnew();
+                return null;
+            }
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.M)
+    private SharedPreferences prepared(SharedPreferences file, String keys) throws GeneralSecurityException, IOException {
         final SharedPreferences store = initializeEncryptedSharedPreferencesManager(applicationContext, file);
         final boolean complete = checkAndMigrateToEncrypted(file, store);
         // Kept only when it surely holds the keys of the file: those that were there before and still are.
+        prepareAnew();
         if (complete && keys != null && keys.equals(keysOf(file))) {
             PREPARED.put(SHARED_PREFERENCES_NAME, new Prepared(store, keys, ELEMENT_PREFERENCES_KEY_PREFIX));
         }
         return store;
+    }
+
+    // --- When the store does not open
+
+    /** The files whose store did not open the last time, those that are lost, and those for which this start of the app is counted. */
+    static final Set<String> CLOSED = new HashSet<>();
+    static final Set<String> LOST = new HashSet<>();
+    static final Set<String> COUNTED = new HashSet<>();
+    private static final String ON_FALLBACK = "fallback";
+    /** Whether somebody has opened the app since this process began: a process can also be there for a push message only. */
+    static volatile boolean hasScreen = false;
+
+    /**
+     * Whether the plugin stays on its fallback, as before. Otherwise the caller gets an error, and the next call tries again: entries that
+     * cannot be read now are not missing.
+     */
+    private boolean staysOnFallback(SharedPreferences file, boolean isLost) {
+        if (keysOf(file) == null || isLost) return true;
+        final boolean isMixed = hasOlderEntries(file);
+        final SharedPreferences note = closedNote(applicationContext);
+        final boolean isOnFallback = note.getBoolean(ON_FALLBACK, false);
+        // As before, and in every file: they have one master key.
+        if (!note.getBoolean(SHARED_PREFERENCES_NAME + ".opened", false) && (isMixed || isOnFallback)) {
+            if (!isOnFallback) note.edit().putBoolean(ON_FALLBACK, true).apply();
+            return true;
+        }
+        if (neverOpens()) return true;
+        // An entry in the older format is served, and nothing is said of the others.
+        holdsClosedEntries = isMixed;
+        return isMixed;
+    }
+
+    private void requireAnswer(String key) throws SecureStoreUnavailableException {
+        if (holdsClosedEntries && !preferences.contains(key)) throw closedEntry();
+    }
+
+    private static SecureStoreUnavailableException closedEntry() {
+        return new SecureStoreUnavailableException(new GeneralSecurityException("There may be another entry of that name"));
+    }
+
+    /** Entries in the older format that were not taken over yet. */
+    private boolean hasOlderEntries(SharedPreferences file) {
+        for (String name : file.getAll().keySet()) {
+            if (name.startsWith(ELEMENT_PREFERENCES_KEY_PREFIX + '_')) return true;
+        }
+        return false;
+    }
+
+    /** The master key is another one, or it is gone. */
+    private boolean isLost(Exception failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            // The library tries the master key out before it uses it, so this is about the keys of the file.
+            if (cause instanceof AEADBadTagException) return true;
+        }
+        try {
+            final KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
+            keyStore.load(null);
+            // Until Android 11 a key store that fails says that there is no key. One that gives the other key of this plugin does answer.
+            final String other = applicationContext.getPackageName() + ".FlutterSecureStoragePluginKey";
+            return keyStore.getKey(other, null) != null
+                    && keyStore.getKey(MasterKey.DEFAULT_MASTER_KEY_ALIAS, null) == null
+                    && keyStore.getKey(other, null) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * On some phones the key store breaks for good, and an error would lock the person out for ever.
+     */
+    private boolean neverOpens() {
+        final SharedPreferences note = closedNote(applicationContext);
+        final String since = SHARED_PREFERENCES_NAME + ".since", starts = SHARED_PREFERENCES_NAME + ".starts";
+        final long now = System.currentTimeMillis();
+        long first = note.getLong(since, now);
+        int count = note.getInt(starts, 0);
+        if (first > now) { // The clock was in the future then.
+            first = now;
+            count = 0;
+            COUNTED.remove(SHARED_PREFERENCES_NAME);
+        }
+        if (hasScreen && COUNTED.add(SHARED_PREFERENCES_NAME)) count++;
+        if (first != note.getLong(since, 0) || count != note.getInt(starts, 0)) note.edit().putLong(since, first).putInt(starts, count).apply();
+        return now - first > 24 * 60 * 60 * 1000L && count >= 3;
+    }
+
+    /** Leaves the mark that this version has opened the store. */
+    private void forgetClosed() {
+        final SharedPreferences note = closedNote(applicationContext);
+        final String since = SHARED_PREFERENCES_NAME + ".since";
+        final String opened = SHARED_PREFERENCES_NAME + ".opened";
+        if (note.contains(since) || note.contains(ON_FALLBACK) || !note.getBoolean(opened, false)) {
+            note.edit().putBoolean(opened, true).remove(ON_FALLBACK).remove(since).remove(SHARED_PREFERENCES_NAME + ".starts").apply();
+        }
+        COUNTED.remove(SHARED_PREFERENCES_NAME);
+    }
+
+    /** Not in the file of the store: the library cannot list a file that holds a name that it did not write. */
+    static SharedPreferences closedNote(Context context) {
+        return context.getSharedPreferences("FlutterSecureStorageClosed", Context.MODE_PRIVATE);
     }
 
     /** Null when the file does not hold both. */
@@ -308,16 +460,21 @@ public class FlutterSecureStorage {
     @RequiresApi(api = Build.VERSION_CODES.M)
     private SharedPreferences initializeEncryptedSharedPreferencesManager(Context context, SharedPreferences file) throws GeneralSecurityException, IOException {
         // A file with keys never reaches the code that makes a master key: a new one could not open it. The builder makes one whenever the
-        // key store says that there is none, and a key store that fails for a moment says so too.
+        // key store says that there is none, and a key store that fails for a moment says so too. All files of the app have the same one.
         if (keysOf(file) == null) {
-            new MasterKey.Builder(context)
-                    .setKeyGenParameterSpec(
-                            new KeyGenParameterSpec
-                                    .Builder(MasterKey.DEFAULT_MASTER_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                                    .setKeySize(256).build())
-                    .build();
+            final KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
+            keyStore.load(null);
+            if (keyStore.getKey(MasterKey.DEFAULT_MASTER_KEY_ALIAS, null) == null) {
+                if (isMasterKeyNeeded()) throw new GeneralSecurityException("Another file needs the master key that the key store does not give");
+                new MasterKey.Builder(context)
+                        .setKeyGenParameterSpec(
+                                new KeyGenParameterSpec
+                                        .Builder(MasterKey.DEFAULT_MASTER_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                                        .setKeySize(256).build())
+                        .build();
+            }
         }
         return EncryptedSharedPreferences.create(
                 SHARED_PREFERENCES_NAME,
@@ -328,10 +485,35 @@ public class FlutterSecureStorage {
         );
     }
 
+    /**
+     * Whether any preferences of the app hold keys that a master key has sealed. Only asked for a new file whose master key is not there.
+     * Read from the disk piece by piece: asking Android for every file would keep them all in memory from then on.
+     */
+    private boolean isMasterKeyNeeded() throws IOException {
+        if (!PREPARED.isEmpty()) return true;
+        final File[] files = new File(applicationContext.getApplicationInfo().dataDir, "shared_prefs").listFiles();
+        if (files == null) return false;
+        for (File file : files) {
+            // The end of one piece and the beginning of the next one are looked at together.
+            final String sought = "__androidx_security_crypto_encrypted_prefs_";
+            final char[] piece = new char[8192];
+            String end = "";
+            try (Reader reader = new InputStreamReader(new FileInputStream(file), StandardCharsets.ISO_8859_1)) {
+                for (int length; (length = reader.read(piece)) > 0; ) {
+                    final String text = end + new String(piece, 0, length);
+                    if (text.contains(sought)) return true;
+                    end = text.substring(Math.max(0, text.length() - sought.length()));
+                }
+            }
+        }
+        return false;
+    }
+
     private String decodeRawValue(String value) throws Exception {
         if (value == null) {
             return null;
         }
+        if (storageCipher == null) throw new SecureStoreUnavailableException(new GeneralSecurityException("No key for an entry in the older format"));
         byte[] data = Base64.decode(value, 0);
         byte[] result = storageCipher.decrypt(data);
 

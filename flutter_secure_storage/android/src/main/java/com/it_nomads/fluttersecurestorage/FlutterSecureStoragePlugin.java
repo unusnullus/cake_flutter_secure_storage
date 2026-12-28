@@ -14,13 +14,15 @@ import java.io.StringWriter;
 import java.util.Map;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
+import io.flutter.embedding.engine.plugins.activity.ActivityAware;
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler;
 import io.flutter.plugin.common.MethodChannel.Result;
 
-public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlugin {
+public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlugin, ActivityAware {
 
     private static final String TAG = "FlutterSecureStoragePl";
     private MethodChannel channel;
@@ -58,6 +60,23 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
             channel = null;
         }
         secureStorage = null;
+    }
+
+    @Override
+    public void onAttachedToActivity(@NonNull ActivityPluginBinding binding) {
+        FlutterSecureStorage.hasScreen = true;
+    }
+
+    @Override
+    public void onReattachedToActivityForConfigChanges(@NonNull ActivityPluginBinding binding) {
+    }
+
+    @Override
+    public void onDetachedFromActivityForConfigChanges() {
+    }
+
+    @Override
+    public void onDetachedFromActivity() {
     }
 
     @Override
@@ -180,6 +199,9 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
                         result.notImplemented();
                         break;
                 }
+            } catch (SecureStoreUnavailableException e) {
+                // The next call tries again. Never a reason to reset anything.
+                result.error(SecureStoreUnavailableException.CODE, call.method, e.getMessage());
             } catch (FileNotFoundException e) {
                 Log.i("Creating sharedPrefs", e.getLocalizedMessage());
             } catch (Exception e) {
