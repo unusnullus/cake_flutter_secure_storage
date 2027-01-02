@@ -146,12 +146,7 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
                     case "read": {
                         String key = getKeyFromCall(call);
 
-                        if (secureStorage.containsKey(key)) {
-                            String value = secureStorage.read(key);
-                            result.success(value);
-                        } else {
-                            result.success(null);
-                        }
+                        result.success(secureStorage.read(key));
                         break;
                     }
                     case "readAll": {

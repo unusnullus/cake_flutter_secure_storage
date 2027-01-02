@@ -64,8 +64,11 @@ public class FlutterSecureStorage {
         return preferences.contains(key);
     }
 
+    /** Null when there is no such entry. */
     String read(String key) throws Exception {
         ensureInitialized();
+        // The key of the older format gets a second chance, as it had when containsKey() was called before this.
+        if (storageCipher == null && preferences.contains(key)) ensureInitialized();
 
         String rawValue = preferences.getString(key, null);
         if (getUseEncryptedSharedPreferences()) {
